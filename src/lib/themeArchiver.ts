@@ -1,16 +1,12 @@
 import JSZip from 'jszip';
 import {
-  compositeLayersPng,
   extractMtzTileMask,
-  fillSolidPng,
   readPngWidth,
-  recolorPng,
   RecolorPalette,
-  resizePng,
   TileMask,
   tileMaskToPng,
-  tintGlyphPng,
 } from './iconRecolorer';
+import { createIconProcessor } from './iconWorkerPool';
 
 export interface ConversionStats {
   replaced: number;
@@ -83,27 +79,6 @@ const ALIAS_GROUPS: string[][] = [
   ],
 ];
 
-async function processConcurrently<T>(
-  items: T[],
-  concurrency: number,
-  task: (item: T, idx: number) => Promise<void>
-): Promise<void> {
-  let index = 0;
-  const workerCount = Math.min(concurrency, items.length);
-  const workers: Promise<void>[] = [];
-  for (let i = 0; i < workerCount; i++) {
-    workers.push(
-      (async () => {
-        while (index < items.length) {
-          const currentIdx = index++;
-          await task(items[currentIdx], currentIdx);
-        }
-      })()
-    );
-  }
-  await Promise.all(workers);
-}
-
 function isSpecial(name: string): boolean {
   return SPECIAL_PREFIXES.some((p) => name.startsWith(p));
 }
@@ -129,6 +104,25 @@ function parentDirName(path: string): string {
   return parts.length >= 2 ? parts[parts.length - 2] : '';
 }
 
+async function extractEntriesParallel(
+  entries: Array<{ path: string; entry: JSZip.JSZipObject }>,
+  map: Map<string, Uint8Array>
+): Promise<void> {
+  const batchSize = 64;
+  for (let i = 0; i < entries.length; i += batchSize) {
+    const chunk = entries.slice(i, i + batchSize);
+    const results = await Promise.all(
+      chunk.map(async ({ path, entry }) => ({
+        path,
+        bytes: await entry.async('uint8array'),
+      }))
+    );
+    for (const { path, bytes } of results) {
+      map.set(path, bytes);
+    }
+  }
+}
+
 async function extractIconsFromZip(zip: JSZip): Promise<Map<string, Uint8Array>> {
   const map = new Map<string, Uint8Array>();
 
@@ -136,13 +130,13 @@ async function extractIconsFromZip(zip: JSZip): Promise<Map<string, Uint8Array>>
   if (nestedIcons && !nestedIcons.dir) {
     const nestedBytes = await nestedIcons.async('uint8array');
     const innerZip = await JSZip.loadAsync(nestedBytes);
+    const list: Array<{ path: string; entry: JSZip.JSZipObject }> = [];
     for (const [rawName, entry] of Object.entries(innerZip.files)) {
       if (entry.dir) continue;
       const clean = sanitizeZipPath(rawName);
-      if (clean) {
-        map.set(clean, await entry.async('uint8array'));
-      }
+      if (clean) list.push({ path: clean, entry });
     }
+    await extractEntriesParallel(list, map);
     return map;
   }
 
@@ -152,24 +146,26 @@ async function extractIconsFromZip(zip: JSZip): Promise<Map<string, Uint8Array>>
     name.replace(/\\/g, '/').startsWith('res/drawable-xxhdpi/')
   );
 
+  const list: Array<{ path: string; entry: JSZip.JSZipObject }> = [];
   for (const [rawName, entry] of allEntries) {
     const clean = sanitizeZipPath(rawName);
     if (!clean) continue;
     if (hasIconsDir) {
       if (clean.startsWith('icons/')) {
         const rel = clean.slice('icons/'.length);
-        if (rel) map.set(rel, await entry.async('uint8array'));
+        if (rel) list.push({ path: rel, entry });
       }
     } else if (hasResDir) {
       if (clean.startsWith('res/drawable-xxhdpi/')) {
         const rel = clean.slice('res/drawable-xxhdpi/'.length);
-        if (rel) map.set(rel, await entry.async('uint8array'));
+        if (rel) list.push({ path: rel, entry });
       }
     } else {
-      map.set(clean, await entry.async('uint8array'));
+      list.push({ path: clean, entry });
     }
   }
 
+  await extractEntriesParallel(list, map);
   return map;
 }
 
@@ -294,7 +290,8 @@ export async function runThemeConversion(params: {
     key: string;
     outName: string;
     flatBytes: Uint8Array | null;
-    folderPrefix: string | null;
+    bgBytes: Uint8Array | null;
+    fgBytes: Uint8Array | null;
   }
 
   const items: WorkItem[] = [];
@@ -307,7 +304,8 @@ export async function runThemeConversion(params: {
           key: fileNameWithoutExt(path).toLowerCase(),
           outName: path,
           flatBytes: bytes,
-          folderPrefix: null,
+          bgBytes: null,
+          fgBytes: null,
         });
       }
     } else {
@@ -318,170 +316,188 @@ export async function runThemeConversion(params: {
     }
   }
 
+  const foldersToDelete = new Set<string>();
   for (const folder of topFolders) {
     const fgBytes = outIcons.get(`${folder}/foreground.png`);
     const bgBytes = outIcons.get(`${folder}/background.png`);
     if (fgBytes && bgBytes) {
-      const composited = await compositeLayersPng(bgBytes, fgBytes, maskBytes, targetSize, mtzMask);
+      foldersToDelete.add(folder);
       items.push({
         key: folder.toLowerCase(),
         outName: `${folder}.png`,
-        flatBytes: composited,
-        folderPrefix: `${folder}/`,
+        flatBytes: null,
+        bgBytes,
+        fgBytes,
       });
+    }
+  }
+
+  if (foldersToDelete.size > 0) {
+    for (const k of Array.from(outIcons.keys())) {
+      const slash = k.indexOf('/');
+      if (slash > 0 && foldersToDelete.has(k.slice(0, slash))) {
+        outIcons.delete(k);
+      }
     }
   }
 
   let replaced = 0;
   let recolored = 0;
+  let added = 0;
   const handled = new Set<string>();
   const total = Math.max(1, items.length + donor.size);
   let processed = 0;
   let lastProgressReport = performance.now();
 
-  await processConcurrently(items, 4, async (item) => {
-    handled.add(item.key);
-    const aliasKey = aliasToDonor.get(item.key);
-    const donorEntry = donor.get(item.key) ?? (aliasKey ? donor.get(aliasKey) : undefined);
-
-    if (item.folderPrefix) {
-      for (const k of Array.from(outIcons.keys())) {
-        if (k.startsWith(item.folderPrefix)) outIcons.delete(k);
-      }
-    }
-
-    if (donorEntry) {
-      const resized = await resizePng(donorEntry.bytes, targetSize);
-      outIcons.set(item.outName, resized);
-      replaced++;
-    } else if (item.flatBytes) {
-      const rec = await recolorPng(item.flatBytes, palette, targetSize, mtzMask);
-      outIcons.set(item.outName, rec);
-      recolored++;
-    }
-
-    processed++;
-    const now = performance.now();
-    if (now - lastProgressReport > 100 || processed === items.length) {
-      lastProgressReport = now;
-      onProgress('Слияние и перекраска иконок шаблона…', 0.15 + 0.55 * (processed / total));
-      await yieldFrame();
-    }
+  const processor = createIconProcessor({
+    palette,
+    targetSize,
+    mtzMask,
+    maskBytes,
   });
 
-  // Dynamic icons handling (deskclock dials and hands, weather backgrounds and glyphs)
-  const dynamicIconEntries = Array.from(outIcons.entries()).filter(
-    ([path]) => path.startsWith('dynamic_icons/') && path.toLowerCase().endsWith('.png')
-  );
+  try {
+    onProgress('Слияние и перекраска иконок шаблона…', 0.15);
+    await yieldFrame();
 
-  const clockFoldersFound = new Set<string>();
+    await processor.runAll(items, async (item) => {
+      handled.add(item.key);
+      const aliasKey = aliasToDonor.get(item.key);
+      const donorEntry = donor.get(item.key) ?? (aliasKey ? donor.get(aliasKey) : undefined);
 
-  await processConcurrently(dynamicIconEntries, 4, async ([path, bytes]) => {
-    const fname = baseName(path).toLowerCase();
-    const parent = parentDirName(path).toLowerCase();
-
-    if (parent.includes('deskclock') || parent.includes('clock')) {
-      clockFoldersFound.add(parent);
-      const isHandOrDot =
-        fname.includes('hour') ||
-        fname.includes('minute') ||
-        fname.includes('second') ||
-        fname.includes('hand') ||
-        fname.includes('dot') ||
-        fname.includes('pin') ||
-        fname.includes('center') ||
-        fname.includes('axis');
-
-      if (isHandOrDot) {
-        // Clock hands and center dot/axis -> tinted with foreground color
-        outIcons.set(path, await tintGlyphPng(bytes, palette.fg));
-      } else {
-        // Clock dial / background / face / plate -> recolored with theme palette
-        outIcons.set(path, await recolorPng(bytes, palette, targetSize, mtzMask));
+      if (donorEntry) {
+        const resized = await processor.resize(donorEntry.bytes, targetSize);
+        outIcons.set(item.outName, resized);
+        replaced++;
+      } else if (item.flatBytes) {
+        const rec = await processor.recolor(item.flatBytes, targetSize, true);
+        outIcons.set(item.outName, rec);
+        recolored++;
+      } else if (item.bgBytes && item.fgBytes) {
+        const rec = await processor.compositeAndRecolor(item.bgBytes, item.fgBytes);
+        outIcons.set(item.outName, rec);
+        recolored++;
       }
-    } else if (parent.includes('totemweather') || parent.includes('weather')) {
-      if (fname.includes('background') || fname.includes('bg')) {
-        outIcons.set(path, await fillSolidPng(bytes, palette.bg, mtzMask));
-      } else {
-        outIcons.set(path, await tintGlyphPng(bytes, palette.fg));
-      }
-    } else {
-      // Other dynamic widgets
-      if (
-        fname.includes('background') ||
-        fname.includes('bg') ||
-        fname.includes('dial') ||
-        fname.includes('plate') ||
-        fname.includes('face')
-      ) {
-        outIcons.set(path, await recolorPng(bytes, palette, targetSize, mtzMask));
-      } else {
-        outIcons.set(path, await tintGlyphPng(bytes, palette.fg));
-      }
-    }
-  });
 
-  // Ensure dynamic clock exists across all canonical package folders so that
-  // Honor (UniHomeLauncher looking for com.hihonor.deskclock), Huawei (com.huawei.deskclock),
-  // and AOSP (com.android.deskclock) all find the recolored dynamic clock!
-  const canonicalClockFolders = [
-    'com.hihonor.deskclock',
-    'com.huawei.deskclock',
-    'com.android.deskclock',
-  ];
+      processed++;
+      const now = performance.now();
+      if (now - lastProgressReport > 120 || processed === items.length) {
+        lastProgressReport = now;
+        onProgress('Слияние и перекраска иконок шаблона…', 0.15 + 0.55 * (processed / total));
+      }
+    });
 
-  if (clockFoldersFound.size > 0) {
-    const sourceFolder = Array.from(clockFoldersFound)[0];
-    const sourcePrefix = `dynamic_icons/${sourceFolder}/`;
-    const sourceFiles = Array.from(outIcons.entries()).filter(([p]) =>
-      p.toLowerCase().startsWith(sourcePrefix.toLowerCase())
+    // Dynamic icons handling (deskclock dials and hands, weather backgrounds and glyphs)
+    const dynamicIconEntries = Array.from(outIcons.entries()).filter(
+      ([path]) => path.startsWith('dynamic_icons/') && path.toLowerCase().endsWith('.png')
     );
 
-    for (const targetFolder of canonicalClockFolders) {
-      if (!clockFoldersFound.has(targetFolder.toLowerCase())) {
-        for (const [p, b] of sourceFiles) {
-          const subPath = p.slice(sourcePrefix.length);
-          outIcons.set(`dynamic_icons/${targetFolder}/${subPath}`, b);
+    const clockFoldersFound = new Set<string>();
+
+    await processor.runAll(dynamicIconEntries, async ([path, bytes]) => {
+      const fname = baseName(path).toLowerCase();
+      const parent = parentDirName(path).toLowerCase();
+
+      if (parent.includes('deskclock') || parent.includes('clock')) {
+        clockFoldersFound.add(parent);
+        const isHandOrDot =
+          fname.includes('hour') ||
+          fname.includes('minute') ||
+          fname.includes('second') ||
+          fname.includes('hand') ||
+          fname.includes('dot') ||
+          fname.includes('pin') ||
+          fname.includes('center') ||
+          fname.includes('axis');
+
+        if (isHandOrDot) {
+          outIcons.set(path, await processor.tintGlyph(bytes));
+        } else {
+          outIcons.set(path, await processor.recolor(bytes, targetSize, true));
+        }
+      } else if (parent.includes('totemweather') || parent.includes('weather')) {
+        if (fname.includes('background') || fname.includes('bg')) {
+          outIcons.set(path, await processor.fillSolid(bytes, true));
+        } else {
+          outIcons.set(path, await processor.tintGlyph(bytes));
+        }
+      } else {
+        if (
+          fname.includes('background') ||
+          fname.includes('bg') ||
+          fname.includes('dial') ||
+          fname.includes('plate') ||
+          fname.includes('face')
+        ) {
+          outIcons.set(path, await processor.recolor(bytes, targetSize, true));
+        } else {
+          outIcons.set(path, await processor.tintGlyph(bytes));
+        }
+      }
+    });
+
+    // Ensure dynamic clock exists across all canonical package folders so that
+    // Honor (UniHomeLauncher looking for com.hihonor.deskclock), Huawei (com.huawei.deskclock),
+    // and AOSP (com.android.deskclock) all find the recolored dynamic clock!
+    const canonicalClockFolders = [
+      'com.hihonor.deskclock',
+      'com.huawei.deskclock',
+      'com.android.deskclock',
+    ];
+
+    if (clockFoldersFound.size > 0) {
+      const sourceFolder = Array.from(clockFoldersFound)[0];
+      const sourcePrefix = `dynamic_icons/${sourceFolder}/`;
+      const sourceFiles = Array.from(outIcons.entries()).filter(([p]) =>
+        p.toLowerCase().startsWith(sourcePrefix.toLowerCase())
+      );
+
+      for (const targetFolder of canonicalClockFolders) {
+        if (!clockFoldersFound.has(targetFolder.toLowerCase())) {
+          for (const [p, b] of sourceFiles) {
+            const subPath = p.slice(sourcePrefix.length);
+            outIcons.set(`dynamic_icons/${targetFolder}/${subPath}`, b);
+          }
         }
       }
     }
-  }
 
-  let added = 0;
-  const remainingDonorEntries = Array.from(donor.entries()).filter(
-    ([key]) => !handled.has(key) && !key.includes(' ')
-  );
+    const remainingDonorEntries = Array.from(donor.entries()).filter(
+      ([key]) => !handled.has(key) && !key.includes(' ')
+    );
 
-  await processConcurrently(remainingDonorEntries, 4, async ([, entry]) => {
-    const resized = await resizePng(entry.bytes, targetSize);
-    outIcons.set(entry.fileName, resized);
-    added++;
-    processed++;
-    const now = performance.now();
-    if (now - lastProgressReport > 100 || processed === total) {
-      lastProgressReport = now;
-      onProgress('Добавление иконок из .mtz…', 0.75 + 0.15 * (processed / total));
-      await yieldFrame();
-    }
-  });
-
-  // Synchronize static clock icons and all alias groups across Honor, Huawei, and Android
-  for (const group of ALIAS_GROUPS) {
-    let groupBytes: Uint8Array | null = null;
-    for (const pkg of group) {
-      const b = outIcons.get(`${pkg}.png`);
-      if (b) {
-        groupBytes = b;
-        break;
+    await processor.runAll(remainingDonorEntries, async ([, entry]) => {
+      const resized = await processor.resize(entry.bytes, targetSize);
+      outIcons.set(entry.fileName, resized);
+      added++;
+      processed++;
+      const now = performance.now();
+      if (now - lastProgressReport > 120 || processed === total) {
+        lastProgressReport = now;
+        onProgress('Добавление иконок из .mtz…', 0.75 + 0.15 * (processed / total));
       }
-    }
-    if (groupBytes) {
+    });
+
+    // Synchronize static clock icons and all alias groups across Honor, Huawei, and Android
+    for (const group of ALIAS_GROUPS) {
+      let groupBytes: Uint8Array | null = null;
       for (const pkg of group) {
-        if (!outIcons.has(`${pkg}.png`)) {
-          outIcons.set(`${pkg}.png`, groupBytes);
+        const b = outIcons.get(`${pkg}.png`);
+        if (b) {
+          groupBytes = b;
+          break;
+        }
+      }
+      if (groupBytes) {
+        for (const pkg of group) {
+          if (!outIcons.has(`${pkg}.png`)) {
+            outIcons.set(`${pkg}.png`, groupBytes);
+          }
         }
       }
     }
+  } finally {
+    processor.dispose();
   }
 
   onProgress('Упаковка иконок (STORED)…', 0.9);

@@ -44,7 +44,10 @@ async function decodePng(bytes: Uint8Array): Promise<ImageBitmap> {
   return createImageBitmap(blob);
 }
 
-function createCanvas(w: number, h: number): [HTMLCanvasElement | OffscreenCanvas, CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D] {
+type CanvasPair = [HTMLCanvasElement | OffscreenCanvas, CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D];
+const canvasPool = new Map<string, CanvasPair[]>();
+
+function createCanvas(w: number, h: number): CanvasPair {
   if (typeof OffscreenCanvas !== 'undefined') {
     const canvas = new OffscreenCanvas(w, h);
     const ctx = canvas.getContext('2d', { willReadFrequently: true }) as OffscreenCanvasRenderingContext2D;
@@ -60,6 +63,29 @@ function createCanvas(w: number, h: number): [HTMLCanvasElement | OffscreenCanva
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
   return [canvas, ctx];
+}
+
+function acquireCanvas(w: number, h: number): CanvasPair {
+  const key = `${w}x${h}`;
+  const list = canvasPool.get(key);
+  if (list && list.length > 0) {
+    const pair = list.pop()!;
+    pair[1].clearRect(0, 0, w, h);
+    return pair;
+  }
+  return createCanvas(w, h);
+}
+
+function releaseCanvas(w: number, h: number, pair: CanvasPair): void {
+  const key = `${w}x${h}`;
+  let list = canvasPool.get(key);
+  if (!list) {
+    list = [];
+    canvasPool.set(key, list);
+  }
+  if (list.length < 4) {
+    list.push(pair);
+  }
 }
 
 async function canvasToPngBytes(canvas: HTMLCanvasElement | OffscreenCanvas): Promise<Uint8Array> {
@@ -313,43 +339,91 @@ export async function compositeLayersPng(
   targetSize: number,
   mtzMask: TileMask | null = null
 ): Promise<Uint8Array> {
-  const [canvas, ctx] = createCanvas(targetSize, targetSize);
-  const bg = await decodePng(bgBytes);
+  const pair = acquireCanvas(targetSize, targetSize);
+  const [canvas, ctx] = pair;
   try {
-    ctx.drawImage(bg, 0, 0, targetSize, targetSize);
-  } finally {
-    bg.close();
-  }
-
-  const fg = await decodePng(fgBytes);
-  try {
-    ctx.drawImage(fg, 0, 0, targetSize, targetSize);
-  } finally {
-    fg.close();
-  }
-
-  if (mtzMask) {
-    const mask = getResizedTileMask(mtzMask, targetSize);
-    const img = ctx.getImageData(0, 0, targetSize, targetSize);
-    const data = img.data;
-    const len = targetSize * targetSize;
-    for (let i = 0, j = 3; i < len; i++, j += 4) {
-      const m = mask.alpha[i];
-      if (m < data[j]) data[j] = m;
-    }
-    ctx.putImageData(img, 0, 0);
-  } else if (maskBytes) {
-    const mask = await decodePng(maskBytes);
+    const [bg, fg] = await Promise.all([decodePng(bgBytes), decodePng(fgBytes)]);
     try {
-      ctx.globalCompositeOperation = 'destination-in';
-      ctx.drawImage(mask, 0, 0, targetSize, targetSize);
-      ctx.globalCompositeOperation = 'source-over';
+      ctx.drawImage(bg, 0, 0, targetSize, targetSize);
+      ctx.drawImage(fg, 0, 0, targetSize, targetSize);
     } finally {
-      mask.close();
+      bg.close();
+      fg.close();
     }
-  }
 
-  return canvasToPngBytes(canvas);
+    if (mtzMask) {
+      const mask = getResizedTileMask(mtzMask, targetSize);
+      const img = ctx.getImageData(0, 0, targetSize, targetSize);
+      const data = img.data;
+      const len = targetSize * targetSize;
+      for (let i = 0, j = 3; i < len; i++, j += 4) {
+        const m = mask.alpha[i];
+        if (m < data[j]) data[j] = m;
+      }
+      ctx.putImageData(img, 0, 0);
+    } else if (maskBytes) {
+      const mask = await decodePng(maskBytes);
+      try {
+        ctx.globalCompositeOperation = 'destination-in';
+        ctx.drawImage(mask, 0, 0, targetSize, targetSize);
+        ctx.globalCompositeOperation = 'source-over';
+      } finally {
+        mask.close();
+      }
+    }
+
+    return await canvasToPngBytes(canvas);
+  } finally {
+    releaseCanvas(targetSize, targetSize, pair);
+  }
+}
+
+export async function compositeAndRecolorPng(
+  bgBytes: Uint8Array,
+  fgBytes: Uint8Array,
+  maskBytes: Uint8Array | null,
+  palette: RecolorPalette,
+  targetSize: number,
+  mtzMask: TileMask | null = null
+): Promise<Uint8Array> {
+  const pair = acquireCanvas(targetSize, targetSize);
+  const [canvas, ctx] = pair;
+  try {
+    const [bg, fg] = await Promise.all([decodePng(bgBytes), decodePng(fgBytes)]);
+    try {
+      ctx.drawImage(bg, 0, 0, targetSize, targetSize);
+      ctx.drawImage(fg, 0, 0, targetSize, targetSize);
+    } finally {
+      bg.close();
+      fg.close();
+    }
+
+    if (!mtzMask && maskBytes) {
+      const mask = await decodePng(maskBytes);
+      try {
+        ctx.globalCompositeOperation = 'destination-in';
+        ctx.drawImage(mask, 0, 0, targetSize, targetSize);
+        ctx.globalCompositeOperation = 'source-over';
+      } finally {
+        mask.close();
+      }
+    }
+
+    const img = ctx.getImageData(0, 0, targetSize, targetSize);
+    const src = imageDataToArgb(img.data);
+    let activeMtzAlpha: Uint8Array | null = null;
+    if (mtzMask && mtzMask.fillRatio >= 0.72) {
+      const workMask = getResizedTileMask(mtzMask, targetSize);
+      activeMtzAlpha = workMask.alpha;
+    }
+
+    const out = recolorPixels(src, targetSize, targetSize, palette, activeMtzAlpha, 1);
+    argbToImageData(out, img.data);
+    ctx.putImageData(img, 0, 0);
+    return await canvasToPngBytes(canvas);
+  } finally {
+    releaseCanvas(targetSize, targetSize, pair);
+  }
 }
 
 export async function resizePng(bytes: Uint8Array, targetSize: number): Promise<Uint8Array> {
@@ -362,9 +436,13 @@ export async function resizePng(bytes: Uint8Array, targetSize: number): Promise<
     if (bmp.width === targetSize && bmp.height === targetSize) {
       return bytes;
     }
-    const [canvas, ctx] = createCanvas(targetSize, targetSize);
-    ctx.drawImage(bmp, 0, 0, targetSize, targetSize);
-    return canvasToPngBytes(canvas);
+    const pair = acquireCanvas(targetSize, targetSize);
+    try {
+      pair[1].drawImage(bmp, 0, 0, targetSize, targetSize);
+      return await canvasToPngBytes(pair[0]);
+    } finally {
+      releaseCanvas(targetSize, targetSize, pair);
+    }
   } finally {
     bmp.close();
   }
@@ -379,36 +457,41 @@ export async function fillSolidPng(
   try {
     const w = bmp.width;
     const h = bmp.height;
-    const [workCanvas, workCtx] = createCanvas(w, h);
-    workCtx.drawImage(bmp, 0, 0, w, h);
-    const img = workCtx.getImageData(0, 0, w, h);
-    const px = imageDataToArgb(img.data);
-    const len = w * h;
-    const rawAlpha = new Uint8Array(len);
-    let solidCount = 0;
-    for (let i = 0; i < len; i++) {
-      const a = px[i] >>> 24;
-      rawAlpha[i] = a;
-      if (a >= 235) solidCount++;
-    }
+    const pair = acquireCanvas(w, h);
+    const [workCanvas, workCtx] = pair;
+    try {
+      workCtx.drawImage(bmp, 0, 0, w, h);
+      const img = workCtx.getImageData(0, 0, w, h);
+      const px = imageDataToArgb(img.data);
+      const len = w * h;
+      const rawAlpha = new Uint8Array(len);
+      let solidCount = 0;
+      for (let i = 0; i < len; i++) {
+        const a = px[i] >>> 24;
+        rawAlpha[i] = a;
+        if (a >= 235) solidCount++;
+      }
 
-    const shape = analyzeAlphaShape(rawAlpha, w, h);
-    let finalAlpha: Uint8Array;
-    if (solidCount >= len * 0.25 && shape.fillRatio >= 0.72 && mtzMask && w === h) {
-      finalAlpha = getResizedTileMask(mtzMask, w).alpha;
-    } else {
-      finalAlpha = smoothAlphaContour(rawAlpha, w, h, 1);
-    }
+      const shape = analyzeAlphaShape(rawAlpha, w, h);
+      let finalAlpha: Uint8Array;
+      if (solidCount >= len * 0.25 && shape.fillRatio >= 0.72 && mtzMask && w === h) {
+        finalAlpha = getResizedTileMask(mtzMask, w).alpha;
+      } else {
+        finalAlpha = smoothAlphaContour(rawAlpha, w, h, 1);
+      }
 
-    const rgb = bgArgb & 0xffffff;
-    for (let i = 0; i < len; i++) {
-      const a = finalAlpha[i];
-      px[i] = a === 0 ? 0 : ((a << 24) | rgb) >>> 0;
-    }
-    argbToImageData(px, img.data);
-    workCtx.putImageData(img, 0, 0);
+      const rgb = bgArgb & 0xffffff;
+      for (let i = 0; i < len; i++) {
+        const a = finalAlpha[i];
+        px[i] = a === 0 ? 0 : ((a << 24) | rgb) >>> 0;
+      }
+      argbToImageData(px, img.data);
+      workCtx.putImageData(img, 0, 0);
 
-    return canvasToPngBytes(workCanvas);
+      return await canvasToPngBytes(workCanvas);
+    } finally {
+      releaseCanvas(w, h, pair);
+    }
   } finally {
     bmp.close();
   }
@@ -429,49 +512,54 @@ export async function recolorPng(
     const w = targetSize ?? bmp.width;
     const h = targetSize ?? bmp.height;
 
-    const [workCanvas, workCtx] = createCanvas(w, h);
-    workCtx.drawImage(bmp, 0, 0, w, h);
-    let img = workCtx.getImageData(0, 0, w, h);
-    let src = imageDataToArgb(img.data);
+    const pair = acquireCanvas(w, h);
+    const [workCanvas, workCtx] = pair;
+    try {
+      workCtx.drawImage(bmp, 0, 0, w, h);
+      let img = workCtx.getImageData(0, 0, w, h);
+      let src = imageDataToArgb(img.data);
 
-    let activeMtzAlpha: Uint8Array | null = null;
-    if (mtzMask && w === h && mtzMask.fillRatio >= 0.72) {
-      const workMask = getResizedTileMask(mtzMask, w);
-      const len = w * h;
-      const rawAlpha = new Uint8Array(len);
-      for (let i = 0; i < len; i++) rawAlpha[i] = src[i] >>> 24;
-      const shape = analyzeAlphaShape(rawAlpha, w, h);
-      const hw = shape.x2 - shape.x1 + 1;
-      const hh = shape.y2 - shape.y1 + 1;
-      if (shape.solidCount >= len * 0.25 && shape.fillRatio >= 0.72 && hw > 0 && hh > 0) {
-        const mtzW = workMask.x2 - workMask.x1 + 1;
-        const mtzH = workMask.y2 - workMask.y1 + 1;
-        const neededScale = Math.max(mtzW / hw, mtzH / hh);
-        const scale = Math.min(1.22, Math.max(0.92, neededScale > 0.99 ? neededScale + 0.015 : neededScale));
-        const hwtCx = (shape.x1 + shape.x2) / 2;
-        const hwtCy = (shape.y1 + shape.y2) / 2;
-        const mtzCx = (workMask.x1 + workMask.x2) / 2;
-        const mtzCy = (workMask.y1 + workMask.y2) / 2;
+      let activeMtzAlpha: Uint8Array | null = null;
+      if (mtzMask && w === h && mtzMask.fillRatio >= 0.72) {
+        const workMask = getResizedTileMask(mtzMask, w);
+        const len = w * h;
+        const rawAlpha = new Uint8Array(len);
+        for (let i = 0; i < len; i++) rawAlpha[i] = src[i] >>> 24;
+        const shape = analyzeAlphaShape(rawAlpha, w, h);
+        const hw = shape.x2 - shape.x1 + 1;
+        const hh = shape.y2 - shape.y1 + 1;
+        if (shape.solidCount >= len * 0.25 && shape.fillRatio >= 0.72 && hw > 0 && hh > 0) {
+          const mtzW = workMask.x2 - workMask.x1 + 1;
+          const mtzH = workMask.y2 - workMask.y1 + 1;
+          const neededScale = Math.max(mtzW / hw, mtzH / hh);
+          const scale = Math.min(1.22, Math.max(0.92, neededScale > 0.99 ? neededScale + 0.015 : neededScale));
+          const hwtCx = (shape.x1 + shape.x2) / 2;
+          const hwtCy = (shape.y1 + shape.y2) / 2;
+          const mtzCx = (workMask.x1 + workMask.x2) / 2;
+          const mtzCy = (workMask.y1 + workMask.y2) / 2;
 
-        workCtx.clearRect(0, 0, w, h);
-        workCtx.drawImage(
-          bmp,
-          mtzCx - hwtCx * scale,
-          mtzCy - hwtCy * scale,
-          w * scale,
-          h * scale
-        );
-        img = workCtx.getImageData(0, 0, w, h);
-        src = imageDataToArgb(img.data);
-        activeMtzAlpha = workMask.alpha;
+          workCtx.clearRect(0, 0, w, h);
+          workCtx.drawImage(
+            bmp,
+            mtzCx - hwtCx * scale,
+            mtzCy - hwtCy * scale,
+            w * scale,
+            h * scale
+          );
+          img = workCtx.getImageData(0, 0, w, h);
+          src = imageDataToArgb(img.data);
+          activeMtzAlpha = workMask.alpha;
+        }
       }
+
+      const out = recolorPixels(src, w, h, palette, activeMtzAlpha, 1);
+      argbToImageData(out, img.data);
+      workCtx.putImageData(img, 0, 0);
+
+      return await canvasToPngBytes(workCanvas);
+    } finally {
+      releaseCanvas(w, h, pair);
     }
-
-    const out = recolorPixels(src, w, h, palette, activeMtzAlpha, 1);
-    argbToImageData(out, img.data);
-    workCtx.putImageData(img, 0, 0);
-
-    return canvasToPngBytes(workCanvas);
   } finally {
     bmp.close();
   }
@@ -692,6 +780,17 @@ function bilateralDenoiseRgb(
       if (ca < 128) {
         out[idx] = center;
         continue;
+      }
+      if (x > 0 && x < w - 1 && y > 0 && y < h - 1) {
+        if (
+          src[idx - 1] === center &&
+          src[idx + 1] === center &&
+          src[idx - w] === center &&
+          src[idx + w] === center
+        ) {
+          out[idx] = center;
+          continue;
+        }
       }
       const cr = (center >>> 16) & 0xff;
       const cg = (center >>> 8) & 0xff;
@@ -1132,7 +1231,6 @@ function computeChamferDistance(bin: Uint8Array, targetVal: number, w: number, h
 }
 
 let blurScratch = new Float32Array(512 * 512);
-let boxScratch = new Float32Array(512 * 512);
 
 function gaussianBlurFloat(src: Float32Array, w: number, h: number, sigma: number): Float32Array {
   const len = w * h;
@@ -1179,118 +1277,90 @@ function gaussianBlurFloat(src: Float32Array, w: number, h: number, sigma: numbe
   return out;
 }
 
-function boxMaxFloat(src: Float32Array, w: number, h: number, radius: number): Float32Array {
-  const len = w * h;
-  if (boxScratch.length < len) {
-    boxScratch = new Float32Array(len);
-  }
-  const tmp = boxScratch;
-  for (let y = 0; y < h; y++) {
-    const row = y * w;
-    for (let x = 0; x < w; x++) {
-      const x0 = Math.max(0, x - radius);
-      const x1 = Math.min(w - 1, x + radius);
-      let mx = 0;
-      for (let xx = x0; xx <= x1; xx++) {
-        const v = src[row + xx];
-        if (v > mx) mx = v;
-      }
-      tmp[row + x] = mx;
-    }
-  }
-  const out = new Float32Array(len);
-  for (let y = 0; y < h; y++) {
-    const row = y * w;
-    const y0 = Math.max(0, y - radius);
-    const y1 = Math.min(h - 1, y + radius);
-    for (let x = 0; x < w; x++) {
-      let mx = 0;
-      for (let yy = y0; yy <= y1; yy++) {
-        const v = tmp[yy * w + x];
-        if (v > mx) mx = v;
-      }
-      out[row + x] = mx;
-    }
-  }
-  return out;
-}
+
+let fgTmpScratch = new Float32Array(512 * 512);
 
 function smoothForegroundField(
   rawFg: Float32Array,
   solidMask: Uint8Array,
   w: number,
   h: number,
-  scaleFactor: number
+  _scaleFactor: number
 ): Float32Array {
   const len = w * h;
-  const bin = new Uint8Array(len);
-  for (let i = 0; i < len; i++) {
-    if (solidMask[i] && rawFg[i] >= 0.5) bin[i] = 1;
+  if (fgTmpScratch.length < len) {
+    fgTmpScratch = new Float32Array(len);
   }
-
-  // Despeckle isolated 1px dots & 1px pinholes
-  const cleanBin = new Uint8Array(bin);
-  for (let y = 1; y < h - 1; y++) {
-    const row = y * w;
-    for (let x = 1; x < w - 1; x++) {
-      const i = row + x;
-      const sum =
-        bin[i - w - 1] +
-        bin[i - w] +
-        bin[i - w + 1] +
-        bin[i - 1] +
-        bin[i + 1] +
-        bin[i + w - 1] +
-        bin[i + w] +
-        bin[i + w + 1];
-      if (bin[i] === 1 && sum <= 1) cleanBin[i] = 0;
-      else if (bin[i] === 0 && sum >= 7 && solidMask[i]) cleanBin[i] = 1;
-    }
-  }
-
-  const distIn = computeChamferDistance(cleanBin, 0, w, h);
-  const distOut = computeChamferDistance(cleanBin, 1, w, h);
-  const sdf = new Float32Array(len);
-
-  for (let i = 0; i < len; i++) {
-    if (cleanBin[i] === 1) {
-      let d = Math.max(0, distIn[i] - 0.5);
-      if (d <= 0.6 && solidMask[i]) {
-        d += Math.min(0.45, Math.max(0, rawFg[i] - 0.5));
-      }
-      sdf[i] = d;
-    } else {
-      let d = Math.max(0, distOut[i] - 0.5);
-      if (d <= 0.6 && solidMask[i]) {
-        d += Math.min(0.45, Math.max(0, 0.5 - rawFg[i]));
-      }
-      sdf[i] = -d;
-    }
-  }
-
-  // Feature-size-aware SDF smoothing: preserves thin lines & sharp tips while ironing out thick rough edges
-  const localThickness = boxMaxFloat(distIn, w, h, 3 * scaleFactor);
-  const sdfGentle = gaussianBlurFloat(sdf, w, h, 0.85 * scaleFactor);
-  const sdfStrong = gaussianBlurFloat(sdf, w, h, 1.9 * scaleFactor);
-
+  const tmp = fgTmpScratch;
   const outFg = new Float32Array(len);
-  const aaHalf = 0.78 * scaleFactor;
-  const aaSpan = 2 * aaHalf;
-  const maxShift = 1.45 * scaleFactor;
-  const thickMin = 2.2 * scaleFactor;
-  const thickSpan = 2.8 * scaleFactor;
+
+  // Fast separable binomial 3x3 smoothing with flat-area bypass
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    tmp[row] = rawFg[row];
+    for (let x = 1; x < w - 1; x++) {
+      const idx = row + x;
+      const v = rawFg[idx];
+      const left = rawFg[idx - 1];
+      const right = rawFg[idx + 1];
+      if ((v === 0 && left === 0 && right === 0) || (v === 1 && left === 1 && right === 1)) {
+        tmp[idx] = v;
+      } else {
+        tmp[idx] = (left + v * 2 + right) * 0.25;
+      }
+    }
+    tmp[row + w - 1] = rawFg[row + w - 1];
+  }
+
+  for (let x = 0; x < w; x++) {
+    outFg[x] = tmp[x];
+    for (let y = 1; y < h - 1; y++) {
+      const idx = y * w + x;
+      const v = tmp[idx];
+      const top = tmp[idx - w];
+      const bot = tmp[idx + w];
+      if ((v === 0 && top === 0 && bot === 0) || (v === 1 && top === 1 && bot === 1)) {
+        outFg[idx] = v;
+      } else {
+        const u = (top + v * 2 + bot) * 0.25;
+        outFg[idx] = u <= 0.04 ? 0 : u >= 0.96 ? 1 : u * u * (3 - 2 * u);
+      }
+    }
+    outFg[(h - 1) * w + x] = tmp[(h - 1) * w + x];
+  }
 
   for (let i = 0; i < len; i++) {
-    if (!solidMask[i]) continue;
-    const thickT = Math.min(1, Math.max(0, (localThickness[i] - thickMin) / thickSpan));
-    const rawDelta = sdfStrong[i] - sdfGentle[i];
-    const clampedDelta = Math.min(maxShift, Math.max(-maxShift, rawDelta));
-    const s = sdfGentle[i] + clampedDelta * thickT;
-    const u = Math.min(1, Math.max(0, (s + aaHalf) / aaSpan));
-    outFg[i] = u * u * (3 - 2 * u);
+    if (!solidMask[i]) outFg[i] = 0;
   }
 
   return outFg;
+}
+
+interface ContourCacheEntry {
+  w: number;
+  h: number;
+  hash: number;
+  rawAlpha: Uint8Array;
+  outAlpha: Uint8Array;
+}
+
+const alphaContourCache: ContourCacheEntry[] = [];
+
+function hashAlphaSamples(rawAlpha: Uint8Array, len: number): number {
+  let h = 2166136261;
+  const step = Math.max(1, len >>> 8);
+  for (let i = 0; i < len; i += step) {
+    h ^= rawAlpha[i];
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function alphaEquals(a: Uint8Array, b: Uint8Array, len: number): boolean {
+  for (let i = 0; i < len; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 function smoothAlphaContour(
@@ -1300,6 +1370,14 @@ function smoothAlphaContour(
   scaleFactor: number
 ): Uint8Array {
   const len = w * h;
+  const hash = hashAlphaSamples(rawAlpha, len);
+  for (let idx = 0; idx < alphaContourCache.length; idx++) {
+    const entry = alphaContourCache[idx];
+    if (entry.w === w && entry.h === h && entry.hash === hash && alphaEquals(entry.rawAlpha, rawAlpha, len)) {
+      return entry.outAlpha;
+    }
+  }
+
   const bin = new Uint8Array(len);
   for (let i = 0; i < len; i++) {
     if (rawAlpha[i] >= 128) bin[i] = 1;
@@ -1340,6 +1418,16 @@ function smoothAlphaContour(
     }
   }
 
+  if (alphaContourCache.length >= 12) {
+    alphaContourCache.shift();
+  }
+  alphaContourCache.push({
+    w,
+    h,
+    hash,
+    rawAlpha: new Uint8Array(rawAlpha),
+    outAlpha,
+  });
   return outAlpha;
 }
 
