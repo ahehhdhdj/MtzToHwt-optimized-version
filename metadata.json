@@ -1,0 +1,5 @@
+{
+  "name": "MtzToHwt",
+  "description": "Конвертер и перекрашиватель иконок из тем Xiaomi (.mtz) в темы Huawei/Honor (.hwt) прямо в браузере.",
+  "requestFramePermissions": []
+}
